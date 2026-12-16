@@ -161,7 +161,7 @@ def build_prompt(data: ReportInput, examples: list[str]) -> str:
     revision_request = data.revision_request.strip()
     previous_comment = data.previous_comment.strip()
 
-    if revision_request:
+    if revision_request and previous_comment:
         base_prompt += f"""
 
 지금은 코멘트를 처음부터 새로 쓰는 것이 아니라, 아래 "이전 코멘트"를 선생님의
@@ -226,7 +226,7 @@ def _pick_examples() -> list[str]:
 
 def generate_ai_comment(data: ReportInput) -> str:
     # 수정 요청은 이전 코멘트를 유지하는 게 목적이라 유사도 검사를 하지 않는다.
-    if data.revision_request.strip():
+    if data.revision_request.strip() and data.previous_comment.strip():
         return _call_gemini(build_prompt(data, _pick_examples()))
 
     best_score, best_comment = None, None

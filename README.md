@@ -86,7 +86,6 @@ uvicorn main:app --reload # http://127.0.0.1:8000
 ```
 
 `GEMINI_API_KEY`가 없으면 `ai_comment.py`가 import 시점에 바로 에러를 냅니다.
-키는 [Google AI Studio](https://aistudio.google.com/apikey)에서 발급받습니다.
 앱을 로컬 서버에 붙이려면 `baseUrl`을 `http://127.0.0.1:8000`으로 바꾸세요.
 
 ### 배포
@@ -134,7 +133,7 @@ Environment에 등록된 값을 쓰며, 로컬 `backend/.env`와는 별개입니
 더 강조해줘")에 맞춰 다듬어 돌려줍니다. 앱의 "수정 요청 반영해 다시 생성" 버튼이 이 방식으로
 동작합니다.
 
-코멘트는 `gemini-2.5-flash-lite`로 먼저 시도하고, 실패하면 `gemini-2.5-flash`로
+코멘트는 `gemini-2.5-flash`로 먼저 시도하고, 실패하면 `gemini-2.5-flash-light`로
 넘어갑니다. 모델당 3회까지 재시도합니다.
 
 ## 개발 메모
