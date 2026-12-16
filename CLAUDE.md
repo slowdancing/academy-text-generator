@@ -24,9 +24,6 @@ All UI text, generated reports, and the AI prompt are in Korean.
 - `flutter run` — run the app (pick a device/emulator)
 - `flutter analyze` — static analysis (uses `flutter_lints` via `analysis_options.yaml`)
 - `flutter test` — run widget tests
-  - Note: `test/widget_test.dart` is the unmodified Flutter starter template
-    (tests a counter app and references `MyApp`, which doesn't exist in this
-    project). It will fail until it's rewritten or removed.
 
 ### Backend (run from `backend/`)
 - `pip install -r requirements.txt` — install dependencies
@@ -62,7 +59,7 @@ All UI text, generated reports, and the AI prompt are in Korean.
 - `backend/ai_comment.py` — builds a long few-shot prompt (Korean example
   comments + house-style writing rules) from the `ReportInput`, then calls the
   Gemini API via `google-genai`. It tries `gemini-2.5-flash` then falls back to
-  `gemini-2.5-flash-light`, with up to 3 attempts per model (1.5s sleep between
+  `gemini-2.5-flash-lite`, with up to 3 attempts per model (1.5s sleep between
   retries on error).
 - To change the AI comment's tone/structure/rules, edit the example comments
   and "작성 규칙" (writing rules) section inside `build_prompt()` in

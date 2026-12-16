@@ -133,7 +133,7 @@ Environment에 등록된 값을 쓰며, 로컬 `backend/.env`와는 별개입니
 더 강조해줘")에 맞춰 다듬어 돌려줍니다. 앱의 "수정 요청 반영해 다시 생성" 버튼이 이 방식으로
 동작합니다.
 
-코멘트는 `gemini-2.5-flash`로 먼저 시도하고, 실패하면 `gemini-2.5-flash-light`로
+코멘트는 `gemini-2.5-flash`로 먼저 시도하고, 실패하면 `gemini-2.5-flash-lite`로
 넘어갑니다. 모델당 3회까지 재시도합니다.
 
 ## 개발 메모
@@ -147,7 +147,6 @@ Environment에 등록된 값을 쓰며, 로컬 `backend/.env`와는 별개입니
 - CORS는 `http://localhost:*` / `http://127.0.0.1:*`만 허용합니다. 웹으로 배포한다면
   `backend/main.py`의 `allow_origin_regex`에 해당 도메인을 추가해야 합니다.
 - 정적 분석: `flutter analyze`
-- `test/widget_test.dart`는 아직 Flutter 기본 템플릿이라 현재 상태로는 실패합니다.
 
 ## 라이선스
 
