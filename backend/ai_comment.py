@@ -1,8 +1,15 @@
 import os
+import random
+import re
 import time
+from collections import deque
+from difflib import SequenceMatcher
+
 from dotenv import load_dotenv
 from google import genai
+from google.genai import types
 
+from examples import EXAMPLES
 from schemas import ReportInput
 
 load_dotenv()
@@ -15,147 +22,122 @@ if not GEMINI_API_KEY:
 client = genai.Client(api_key=GEMINI_API_KEY)
 
 
-def build_prompt(data: ReportInput) -> str:
-    test_summary = "\n".join(
-        [
-            f"- {result.unit}: {result.total}문항 중 {result.correct}개 정답"
-            for result in data.test_results
-        ]
+# ---------------------------------------------------------------------------
+# 코멘트가 서로 너무 비슷하게 나오는 문제를 줄이기 위한 설정
+# ---------------------------------------------------------------------------
+# 1) 예시를 매번 전부 넣지 않고 몇 개만 무작위로 골라 넣는다.
+#    (예시 14개를 다 넣으면 모델이 예시에 반복되는 문장을 그대로 베꼈다.)
+NUM_EXAMPLES = 3
+
+# 2) 샘플링 온도를 조금 올려 표현이 다양해지게 한다.
+TEMPERATURE = 1.0
+TOP_P = 0.95
+
+# 3) 생성된 코멘트를 코드로 검사해서, 너무 비슷하면 다시 생성한다.
+MAX_TRIES = 3                  # 최대 생성 횟수 (가장 덜 비슷한 결과를 고름)
+COPY_SENTENCE_THRESHOLD = 0.85  # 예시 문장과 이 이상 비슷하면 "베낀 문장"으로 본다
+MAX_COPY_RATIO = 0.4           # 베낀 문장 비율이 이걸 넘으면 다시 생성
+MAX_RECENT_SIMILARITY = 0.6    # 최근에 만든 코멘트와 이 이상 비슷하면 다시 생성
+
+# 최근에 만든 코멘트 (서버가 재시작되면 비워진다)
+_recent_comments: deque = deque(maxlen=20)
+
+
+# ---------------------------------------------------------------------------
+# 유사도 계산 (LLM을 쓰지 않고 문자열 비교로만 판단)
+# ---------------------------------------------------------------------------
+def _normalize(text: str) -> str:
+    """공백·문장부호·앞의 '-'를 지워서 비교하기 쉽게 만든다."""
+    return re.sub(r"[\s\.\,\-!?~]", "", text)
+
+
+def _split_sentences(text: str) -> list[str]:
+    """줄바꿈과 마침표 기준으로 문장을 나누고, 너무 짧은 조각은 버린다."""
+    pieces = re.split(r"[\n]+|(?<=[.!?])\s+", text)
+    return [p.strip() for p in pieces if len(_normalize(p)) >= 8]
+
+
+def _similarity(a: str, b: str) -> float:
+    return SequenceMatcher(None, _normalize(a), _normalize(b)).ratio()
+
+
+_EXAMPLE_SENTENCES = [s for ex in EXAMPLES for s in _split_sentences(ex)]
+
+
+def copy_ratio(comment: str) -> float:
+    """코멘트 문장 중 예시 문장을 거의 그대로 가져온 문장의 비율.
+
+    첫 문장(평가 소개)과 마지막 문장(마무리 인사)은 원래 정해진 틀이라 검사에서 뺀다.
+    """
+    sentences = _split_sentences(comment)
+    body = sentences[1:-1] if len(sentences) > 2 else sentences
+    if not body:
+        return 0.0
+    copied = 0
+    for sentence in body:
+        best = max((_similarity(sentence, ex) for ex in _EXAMPLE_SENTENCES), default=0.0)
+        if best >= COPY_SENTENCE_THRESHOLD:
+            copied += 1
+    return copied / len(body)
+
+
+def recent_similarity(comment: str) -> float:
+    """최근에 만든 다른 코멘트들과의 최대 유사도."""
+    return max((_similarity(comment, prev) for prev in _recent_comments), default=0.0)
+
+
+def diversity_score(comment: str) -> float:
+    """1 이하면 통과. 클수록 예시나 최근 코멘트와 비슷하다는 뜻."""
+    return max(
+        copy_ratio(comment) / MAX_COPY_RATIO,
+        recent_similarity(comment) / MAX_RECENT_SIMILARITY,
     )
 
-    units_summary = "\n".join(
-        [f"- {unit}" for unit in data.units if unit.strip()]
+
+# ---------------------------------------------------------------------------
+# 프롬프트
+# ---------------------------------------------------------------------------
+def _test_line(unit: str, total: int, correct: int) -> str:
+    if total <= 0:
+        return f"- {unit}: {correct}개 정답"
+    rate = round(correct / total * 100)
+    note = ", 만점" if correct == total else ""
+    return f"- {unit}: {total}문항 중 {correct}개 정답 (정답률 {rate}%{note})"
+
+
+def build_prompt(data: ReportInput, examples: list[str]) -> str:
+    test_summary = "\n".join(
+        _test_line(r.unit, r.total, r.correct) for r in data.test_results
+    )
+    units_summary = "\n".join(f"- {unit}" for unit in data.units if unit.strip())
+    examples_text = "\n\n".join(
+        f"작성 예시 {i}:\n{ex}" for i, ex in enumerate(examples, start=1)
     )
 
     base_prompt = f"""
 너는 초등 수학 학원 선생님이다.
 학부모에게 보낼 주간 학습 안내 문자에 들어갈 코멘트를 작성해라.
 
-아래 작성 예시의 말투와 구조를 최대한 따라라.
+아래 작성 예시는 말투와 분위기만 참고해라.
+예시의 문장을 그대로 가져다 쓰지 말고, 이 학생의 정보에 맞는 문장으로 새로 써라.
 
-작성 예시 1:
--이번 월말평가는 응용단계로 월말평가를 실시하였습니다 
-은호의 꾸준한 학습과 노력으로 사고력문제들은 잘풀어 내고 있습니다
-C단계문제들도 잘 풀고 있으며
-식쓰는 지도와 함께 글씨지도도 꾸준히 하고 있습니다
-5학년 2학기 선행이들어 가고 있으며 2학기 개념들을 잘 습득하여 빠른속도로 문제를 풀어가고 있습니다
-2학기 선행하면서  사고력이요한  C 단계문제를 무리없이  진행할 예정입니다
-정학한 개념정리와 그 개념이 사고력 문제푸는데 이어질수 있도록 지도하겠습니다.
-
-작성 예시 2:
--이번 월말평가는 응용단계로 월말평가를 실시하였습니다 
-하윤이의 꾸준한 학습과 노력으로 사과력문제들은 잘풀어 내고 있습니다
-문제푸는 속도도 빨라지고 속도에 따른 오답은 없습니다
-5학년 2학기 선행이들어 가고 있으며 2학기 개념들을 잘 습득하여 빠른속도로 문제를 풀어가고 있습니다
-2학기 선행하면서  사고력이요한  C 단계문제를 무리없이  진행할 예정입니다
-정학한 개념정리와 그 개념이 사고력 문제푸는데 이어질수 있도록 지도하겠습니다.
-
-작성 예시 3:
--이번 월말평가는 응용단계로 월말평가를 실시하였습니다 
-효원이의 꾸준한 학습과 노력으로 사고력문제들을 잘풀어 내고 있습니다
-문제푸는 속도도 빨라지고 있고 속도에 따른 오답은 없습니다
-6단원 도형파트는 어려워 하고 있지만 기본문제는 무리없이 풀고 있으며 응용문제들도 80%풀어내고 있습니다
-도형의 개념에 대해 다시 설명하였고 저에게도 설명하게 하였습니다
-정학한 개념정리와 그 개념이 사고력 문제푸는데 이어질수 있도록 지도하겠습니다.
-
-작성 예시 4:
--이번 월말평가는 응용단계로 월말평가를 실시하였습니다 
-소온이의 꾸준한 학습과 노력으로 사과력문제들은 잘풀어 내고 있습니다
-문제푸는 속도도 빨라지고 속도에 따른 오답은 없습니다
-5학년 2학기 선행이들어 가고 있으며 2학기 개념들을 잘 습득하여 빠른속도로 문제를 풀어가고 있습니다
-2학기 선행하면서  사고력이요한  C 단계문제를 무리없이  진행할 예정입니다
-정학한 개념정리와 그 개념이 사고력 문제푸는데 이어질수 있도록 지도하겠습니다.
-
-작성 예시 5:
--이번 월말평가는 응용단계로 월말평가를 실시하였습니다 
-재윤이의 꾸준하고 성실한 공부 습관으로 실력이 점점 향상되고 있습니다
-사고력이  향상되어 문제 의도를 잘 파악하여 응용문제들도 잘풀어 냅니다
-숨은 실력을 더 꺼내서 문제에 잘 적용할수 있도록 계속 지도 하겠습니다.
-
-작성 예시 6:
--이번 월말평가는 응용단계로 월말평가를 실시하였고 시원이는 3.4단원 모두 만점을 받았습니다
-시원이는 개념이해도가 빠르고 정확하게 문제도 잘풀어냅니다 
-사고력이 필요한 문제들도 잘풀어나가고 있습니다
-최상위 교재와
-5학년 2학기 선행들어 가고 있으며 2학기 개념들을 잘 습득하여 빠른속도로 문제를 풀어가고 있습니다
-선행은 기본연산교재를 병행하지만 시원이는 연산부분이 따로 필요치 않은걸로 판단되어 병행하지 않았습니다
-필요시 추가로 학습할 계획입니다
-정학한 개념정리와 그 개념이 사고력 문제푸는데 이어질수 있도록 지도하겠습니다.
-
-작성 예시 7:
--이번 월말평가는 응용단계로 월말평가를 실시하였습니다
-예준이는 3단원 만점을 받았습니다
-예준이의 꾸준한 학습과 노력으로 사과력문제들은 잘풀어 내고 있고 실력이 결과로 나오고 있습니다
-5학년 2학기 선행이들어 가고 있으며 2학기 개념들을 잘 습득하여 빠른속도로 문제를 풀어가고 있습니다
-2학기 선행하면서 최상위를 무리없이 천천히 진행할 예정입니다
-정학한 개념정리와 그 개념이 사고력 문제푸는데 이어질수 있도록 지도하겠습니다.
-
-작성 예시 8:
--이번 월말평가는 응용단계로 월말평가를 실시하였습니다 
-정우의 꾸준하고 성실한 공부 습관으로 실력이 점점 향상되고 있습니다
-사고력이  향상되어 문제 의도를 잘 파악하여 응용문제들도 잘풀어 냅니다
-글씨가 너무 작고 흐릿하여 글씨 지도를 이제 본격적으로 할예정입니다
-집에서도 습관들일수 있도록 글씨지도 부탁드립니다.
-
-작성 예시 9:
--이번 월말평가는 응용단계로 월말평가를 실시하였습니다 
-건우는 3단원 만점을 받았습니다
-꾸준하고 성실한 공부 습관으로 좋은 결과가 나왔습니다
-4단원 오답의 경우도 숫자를 잘못적어 틀린오답들 입니다
-문제푸는 데 있어 집중도를 높여 문제를 정확히 보고 풀수있도록 지도 하겠습니다
-글씨가 너무 커서 글씨 지도도 함깨하고 있습니다
-집에서도 습관들일수 있도록 글씨지도 부탁드리며
-만점에 대한 칭찬과 격려 부탁드립니다.
-
-작성 예시 10:
--이번 월말평가는 응용단계로 월말평가를 실시하였습니다 
-리우는 꾸준한 학습과 노력으로 사과력문제들은 잘풀어 내고 있습니다
-문제푸는 속도도 빨라지고 속도에 따른 오답은 없습니다
-5학년 2학기 선행이들어 가고 있으며 2학기 개념들을 잘 습득하여 빠른속도로 문제를 풀어가고 있습니다
-2학기 선행하면서 최상위를 무리없이 천천히 진행할 예정입니다
-정학한 개념정리와 그 개념이 사고력 문제푸는데 이어질수 있도록 지도하겠습니다.
-
-작성 예시 11:
-- 이번 월말평가는 응용단계로 월말평가를 실시하였습니다
-4단원 도형의이동문제도 문제를 제대로 읽지않아 틀린문제들이 대부분이고 혼자 다 고쳐냈습니다
-디딤돌 응용서도 오답 많이 없이 잘풀어오고 수업시간에도 3장은 여유롭게 풀고 갑니다
-윤슬이 실력이 많이 향상되었습니다
-칭찬과 격력 많이 부탁드립니다.
-
-작성 예시 12:
--이번 월말평가는 응용단계로 월말평가를 실시하였습니다 아깝게도 계산실수로 오답이 나왔습니다
-종혁이는 응용교재 풀이를 함에있어 처음접하는 문제들을 고민하고 풀어냄으로 사고력이 많이 향상되었습니다
-글씨와 풀이과정도 안정적으로 되어가고 있습니다
-2학기선행과 더불어 1학기 쎈C 단계 사고력 문제를 접하여 조금 더 응용력과 사고력을 끌어내 볼 계획입니다
-저번 상담주신 내용 참고하여 무리하지 않게 진행할 예정이고
-앞으로도 글씨랑 공부하는 습관이 잘 자리 잡아갈수 있도록 지도하겠습니다.
-
-작성 예시 13:
-- 이번 월말평가는 응용단계로 월말평가를 실시하였고 지호는 4단원 만점을 받았습니다
-지호가 어려워 하던 도형의 이동단원을 아주 정확하게 잘풀었습니다
-지호는 문제를 정확이 읽지 않아 오답이 나옵니다
-문제를 소리내서 읽도록 지도하고 있고 서술형 문제들은 집에서도 소리내서 읽도록 지도 부탁드립니다
-쎈C단계 문제풀이는  사고력이 많이 필요하여 다양한 응용문제로 사고력을 더 키운후 2학기 선행과 함께 진행할 예정입니다.
-
-작성 예시 14:
--이번 월말평가는 빠른시간  잘 풀었습니다
-꾸준한 학습으로 응용서 마무리가 되면 실력이 더 향상될수 있을거라 생각됩니다
-응용서도 역시 도형의 이동 단원에서 오답과 모르는 문제들이 많이 나오고 있는 상황입니다
-4단원은 다양한문제 풀이로 다시 학습할 예정입니다
-꾸준한 학습 이어갈수 있도록 지도하겠습니다.
+{examples_text}
 
 작성 규칙:
 - 출력은 코멘트 본문만 작성할 것
 - "AI가 참고해야 할 초반 내용"은 첫 문장을 만드는 데 가장 우선적으로 사용할 것
 - 첫 문장은 사용자가 입력한 초반 내용을 바탕으로 "이번 월말평가는 ~하였습니다", "이번 수업에서는 ~하였습니다"처럼 자연스럽게 작성할 것
 - 사용자가 입력한 초반 내용을 그대로 복사하지 말고 학부모 문자 말투로 자연스럽게 다듬을 것
+- 학생 정보에 있는 구체적인 내용(단원 이름, 정답률이나 만점, 수업 태도, 과제, 보완점) 중 최소 2가지를 문장에 직접 넣을 것
+- 학생 정보에 없는 내용(선행 진도, 교재 이름, 글씨 지도 등)을 예시에서 가져와 지어내지 말 것
+- 예시에 반복해서 나오는 문장(예: "정확한 개념정리와 그 개념이 ~ 지도하겠습니다")을 그대로 쓰지 말 것
 - 4~6문장으로 작성할 것
 - 너무 AI처럼 과장된 표현을 쓰지 말 것
 - "매우 훌륭합니다", "탁월합니다", "놀라운 성과입니다" 같은 과한 표현 금지
 - 학원에서 학부모에게 문자 보내는 느낌으로 작성할 것
-- 문장 순서는 초반 평가 내용 → 꾸준한 학습 필요성 → 보완 단원 → 향후 지도 계획 → 마무리 순서로 작성할 것
+- 문장 순서는 초반 평가 내용 → 이번 학습에서 잘한 점 → 보완 단원 → 향후 지도 계획 → 마무리 순서로 작성할 것
 - 보완점은 부드럽게 말하되 숨기지 말 것
-- 마지막 문장은 "꾸준한 학습 이어갈수 있도록 지도하겠습니다."와 비슷하게 끝낼 것
+- 마지막 문장은 "~지도하겠습니다." 형태로 끝내되, 이 학생에게 맞는 내용으로 쓸 것
 - 제목, 번호, 따옴표, 마크다운 기호는 출력하지 말 것
 
 학생 정보:
@@ -201,13 +183,15 @@ C단계문제들도 잘 풀고 있으며
     return base_prompt
 
 
-def generate_ai_comment(data: ReportInput) -> str:
-    prompt = build_prompt(data)
-
+# ---------------------------------------------------------------------------
+# Gemini 호출
+# ---------------------------------------------------------------------------
+def _call_gemini(prompt: str) -> str:
     models = [
         "gemini-2.5-flash",
         "gemini-2.5-flash-lite",
     ]
+    config = types.GenerateContentConfig(temperature=TEMPERATURE, top_p=TOP_P)
 
     last_error = None
 
@@ -217,6 +201,7 @@ def generate_ai_comment(data: ReportInput) -> str:
                 response = client.models.generate_content(
                     model=model,
                     contents=prompt,
+                    config=config,
                 )
 
                 if not response.text:
@@ -233,3 +218,32 @@ def generate_ai_comment(data: ReportInput) -> str:
                 time.sleep(1.5)
 
     raise RuntimeError(f"Gemini 코멘트 생성 실패: {repr(last_error)}")
+
+
+def _pick_examples() -> list[str]:
+    return random.sample(EXAMPLES, k=min(NUM_EXAMPLES, len(EXAMPLES)))
+
+
+def generate_ai_comment(data: ReportInput) -> str:
+    # 수정 요청은 이전 코멘트를 유지하는 게 목적이라 유사도 검사를 하지 않는다.
+    if data.revision_request.strip():
+        return _call_gemini(build_prompt(data, _pick_examples()))
+
+    best_score, best_comment = None, None
+
+    for attempt in range(MAX_TRIES):
+        comment = _call_gemini(build_prompt(data, _pick_examples()))
+        score = diversity_score(comment)
+        print(
+            f"DIVERSITY | try={attempt + 1} | copy_ratio={copy_ratio(comment):.2f}"
+            f" | recent_sim={recent_similarity(comment):.2f} | score={score:.2f}"
+        )
+
+        if best_score is None or score < best_score:
+            best_score, best_comment = score, comment
+
+        if score <= 1.0:
+            break
+
+    _recent_comments.append(best_comment)
+    return best_comment
